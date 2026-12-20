@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: record-adaptive-reporting
+    runtime: docker
+    plan: starter
+    healthCheckPath: /api/health
+    autoDeploy: true
+    disk:
+      name: record-storage
+      mountPath: /var/data
+      sizeGB: 5
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: DATABASE_PATH
+        value: /var/data/record.db
+      - key: UPLOADS_DIR
+        value: /var/data/uploads
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: gemini-3.5-flash-lite
+      - key: COORDINATOR_ACCESS_CODE
+        generateValue: true
+      - key: TRUST_PROXY
+        value: "1"

@@ -102,7 +102,7 @@ Record replaces static, form-first intake with an adaptive, evidence-first workf
 ### Partially Implemented / Environment-Dependent
 
 - **Voice Dictation & Browser Geolocation:** Implemented in `src/lib/voiceAndGeo.ts` using the browser `SpeechRecognition` / `webkitSpeechRecognition` and `navigator.geolocation` APIs. Requires a secure context (`HTTPS` or `localhost`) and browser support; falls back gracefully to manual text entry when unsupported.
-- **Production Cloud Deployment:** Express serves `./dist` if present, but persistence currently relies on local `node:sqlite` (`./data/record.db`) and local disk storage (`./uploads`), which are unsuitable for ephemeral cloud filesystems without migrating to managed PostgreSQL and object storage.
+- **Persistent Single-Node Storage:** Express serves `./dist` alongside `/api/*`, backed by `node:sqlite` (`DATABASE_PATH`) and local upload storage (`UPLOADS_DIR`). Production deployments require a persistent volume/disk (configured out of the box in `docker-compose.yml` and `render.yaml`) rather than ephemeral container storage.
 
 ---
 
@@ -255,11 +255,15 @@ flowchart LR
    npm run dev:client
    ```
 
-6. **Build frontend & run tests:**
+6. **Build, typecheck, test, and run production server:**
    ```bash
-   npm run build
+   npm run typecheck
    npm test
+   npm run build
+   npm start
    ```
+
+   For Docker, Docker Compose, Render, Railway, and split-origin deployment instructions, see [docs/DEPLOYMENT.md](./docs/DEPLOYMENT.md).
 
 ### Branch & Pull Request Workflow
 
@@ -281,9 +285,19 @@ All secrets—especially `GEMINI_API_KEY`—are read exclusively on the backend 
 | `GEMINI_API_KEY` | Google Gemini API key for `/api/ai/*` endpoints | Yes (for AI features; manual fallback works without it) | — |
 | `GEMINI_MODEL` | Gemini model identifier | No | `gemini-3.5-flash-lite` |
 | `COORDINATOR_ACCESS_CODE` | Access code required to unlock `/coordinator` and coordinator APIs | Recommended | `RECORD-COORD-2026` |
+| `NODE_ENV` | Runtime mode (`development` or `production`) | No | `development` |
+| `HOST` | Bind address for Express server | No | `0.0.0.0` |
 | `PORT` | Express server listening port | No | `3001` |
 | `DATABASE_PATH` | Path to SQLite database file | No | `./data/record.db` |
 | `UPLOADS_DIR` | Directory for uploaded attachments | No | `./uploads` |
+| `CORS_ORIGIN` | Comma-separated allowed CORS origins (or `*`) | No | `*` |
+| `TRUST_PROXY` | Express `trust proxy` hop count (`false` or number) | No | `1` |
+| `VITE_API_URL` | Optional API base URL for split-origin frontend builds | No | `""` (same-origin) |
+| `RATE_LIMIT_ENABLED` | Enable built-in API rate limiting (`true` / `false`) | No | `true` |
+| `RATE_LIMIT_WINDOW_MS` | Fixed window duration in ms for AI/upload rate limiters | No | `60000` |
+| `RATE_LIMIT_AI_MAX` | Max requests per window per IP for `/api/ai/*` | No | `30` |
+| `RATE_LIMIT_UPLOAD_MAX` | Max requests per window per IP for `/api/uploads` | No | `30` |
+| `RATE_LIMIT_AUTH_MAX` | Max attempts per 15-min window for `/api/coordinator/verify` | No | `20` |
 | `GEMINI_MAX_RETRIES` | Max retry attempts for transient Gemini errors (`1–5`) | No | `3` |
 | `GEMINI_RETRY_INITIAL_DELAY_MS` | Initial retry backoff delay in ms (`0–10000`) | No | `500` |
 | `GEMINI_RETRY_MAX_DELAY_MS` | Maximum retry backoff delay in ms (`100–60000`) | No | `8000` |
@@ -295,7 +309,7 @@ All secrets—especially `GEMINI_API_KEY`—are read exclusively on the backend 
 
 ## Testing and Verification
 
-The project includes 47 automated tests executed via Node's built-in test runner (`npm test` → `tsx --test server/tests/*.test.ts`).
+The project includes 52 automated tests executed via Node's built-in test runner (`npm test` → `tsx --test server/tests/*.test.ts`).
 
 | Test File | Scope & Coverage |
 | :--- | :--- |
@@ -305,7 +319,7 @@ The project includes 47 automated tests executed via Node's built-in test runner
 | `server/tests/soundManager.test.ts` | Unit tests for Web Audio `SoundManager` preferences, autoplay unlock gating, deduplication, and overlap handling. |
 | `server/tests/voiceAndUpload.test.ts` | Unit tests for browser voice error mapping, insecure HTTP context warnings, and client-side upload file validation. |
 
-**Latest Verified Run (`npm test`):** `47` passed, `0` failed.
+**Latest Verified Run (`npm test`):** `52` passed, `0` failed.
 **Testing Limitations:** Gemini SDK calls in `geminiService.test.ts` are mocked; live Gemini API calls, physical camera/microphone capture, and real device GPS acquisition are not covered by the automated test suite.
 
 ---
@@ -314,16 +328,14 @@ The project includes 47 automated tests executed via Node's built-in test runner
 
 - **Live Gemini API Verification:** Automated tests mock `@google/genai`; end-to-end live Gemini accuracy and latency depend on a valid `GEMINI_API_KEY` and external API availability.
 - **Hardware & Browser-Dependent Inputs:** Voice dictation (`SpeechRecognition`) and GPS (`navigator.geolocation`) require HTTPS (or `localhost`) and browser support, and have not been automated against physical hardware.
-- **Authentication Model:** Coordinator access relies on a single shared `COORDINATOR_ACCESS_CODE` (with a development fallback in `server/app.ts`) rather than per-user accounts/JWTs, and there is no rate limiting on `/api/ai/*`, `/api/uploads`, or `/api/coordinator/verify`.
-- **Cloud Deployment Readiness:** Local `node:sqlite` and `./uploads` disk storage are not suitable for ephemeral cloud hosting (e.g., Render free tier) without migrating to managed PostgreSQL and object storage, adding a production `start` script, and configuring `VITE_API_URL` / CORS origins.
+- **Authentication Model:** Coordinator access relies on a single shared `COORDINATOR_ACCESS_CODE` (with a development fallback in `server/app.ts`) rather than per-user accounts/JWTs.
+- **Single-Instance Persistence:** SQLite (`node:sqlite`) and local disk uploads (`UPLOADS_DIR`) scale cleanly on a single persistent volume (`docker-compose.yml`, `render.yaml`, `railway.json`), but multi-replica horizontal scaling would require migrating to managed PostgreSQL and shared object storage.
 
 ---
 
 ## Future Roadmap
 
-- Migrate relational persistence from `node:sqlite` to managed PostgreSQL (e.g., Neon) and file uploads to persistent object storage (e.g., Cloudflare R2 or Supabase Storage).
-- Add production `start` / `build:server` scripts, `VITE_API_URL` environment configuration, and strict `CORS_ORIGIN` allowlisting for split-origin cloud deployment.
-- Add rate limiting on AI analysis, file upload, and coordinator verification endpoints.
+- Optional adapter for managed PostgreSQL and object storage (e.g., Cloudflare R2 or S3) to enable multi-replica horizontal scaling.
 - Replace the shared coordinator access code with role-based authentication and audit logs.
 - Support live status push updates (Server-Sent Events or WebSockets) between coordinator actions and reporter tracking pages.
 

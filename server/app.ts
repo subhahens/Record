@@ -29,6 +29,7 @@ import {
 } from './db.js';
 import { AiServiceError, analyzeProblem, structureReport } from './ai.js';
 import { defaultGeminiService } from './services/geminiService.js';
+import { createRateLimiter } from './rateLimit.js';
 
 const ALLOWED_IMAGE_MIME = new Set([
   'image/jpeg',
@@ -94,11 +95,60 @@ export function getCoordinatorAccessCode(): string {
   return process.env.COORDINATOR_ACCESS_CODE?.trim() || 'RECORD-COORD-2026';
 }
 
-export function createApp(options: {
+function parsePositiveInt(raw: string | undefined, fallback: number): number {
+  const num = Number(raw);
+  return Number.isFinite(num) && num > 0 ? Math.floor(num) : fallback;
+}
+
+function resolveCorsOptions(explicitOrigin?: string): cors.CorsOptions {
+  const raw = (explicitOrigin ?? process.env.CORS_ORIGIN ?? '').trim();
+  if (!raw || raw === '*') {
+    return {
+      origin: true,
+      allowedHeaders: ['Content-Type', 'X-Coordinator-Code', 'X-Tracking-Code'],
+    };
+  }
+
+  const allowedOrigins = new Set(
+    raw
+      .split(',')
+      .map((o) => o.trim().replace(/\/+$/, ''))
+      .filter(Boolean),
+  );
+
+  return {
+    origin(origin, callback) {
+      // Allow same-origin/non-browser requests (curl, server healthchecks) without Origin header
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+      const normalized = origin.trim().replace(/\/+$/, '');
+      if (allowedOrigins.has(normalized)) {
+        callback(null, true);
+        return;
+      }
+      callback(new Error('Origin not allowed by CORS policy.'));
+    },
+    allowedHeaders: ['Content-Type', 'X-Coordinator-Code', 'X-Tracking-Code'],
+  };
+}
+
+export interface CreateAppOptions {
   db: DatabaseSync;
   uploadsDir: string;
   unlinkFile?: (filePath: string) => void;
-}) {
+  corsOrigin?: string;
+  rateLimit?: {
+    enabled?: boolean;
+    windowMs?: number;
+    aiMax?: number;
+    uploadMax?: number;
+    authMax?: number;
+  };
+}
+
+export function createApp(options: CreateAppOptions) {
   const { db, uploadsDir, unlinkFile } = options;
 
   if (!fs.existsSync(uploadsDir)) {
@@ -106,14 +156,56 @@ export function createApp(options: {
   }
 
   const app = express();
-  app.use(cors());
+  app.disable('x-powered-by');
+
+  const trustProxyRaw = process.env.TRUST_PROXY?.trim().toLowerCase();
+  if (trustProxyRaw === 'false' || trustProxyRaw === '0') {
+    app.set('trust proxy', false);
+  } else if (trustProxyRaw && /^\d+$/.test(trustProxyRaw)) {
+    app.set('trust proxy', Number(trustProxyRaw));
+  } else {
+    app.set('trust proxy', 1);
+  }
+
+  app.use(cors(resolveCorsOptions(options.corsOrigin)));
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('X-Frame-Options', 'DENY');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(self), microphone=(self), geolocation=(self)');
     next();
   });
   app.use(express.json({ limit: '2mb' }));
+
+  const rateLimitEnabled =
+    options.rateLimit?.enabled ?? process.env.RATE_LIMIT_ENABLED?.trim().toLowerCase() !== 'false';
+  const defaultWindowMs =
+    options.rateLimit?.windowMs ?? parsePositiveInt(process.env.RATE_LIMIT_WINDOW_MS, 60_000);
+  const aiRateLimiter = createRateLimiter({
+    enabled: rateLimitEnabled,
+    windowMs: defaultWindowMs,
+    maxRequests: options.rateLimit?.aiMax ?? parsePositiveInt(process.env.RATE_LIMIT_AI_MAX, 30),
+    keyPrefix: 'ai',
+    message: 'Too many AI analysis requests. Please wait briefly or continue manually.',
+  });
+  const uploadRateLimiter = createRateLimiter({
+    enabled: rateLimitEnabled,
+    windowMs: defaultWindowMs,
+    maxRequests:
+      options.rateLimit?.uploadMax ?? parsePositiveInt(process.env.RATE_LIMIT_UPLOAD_MAX, 30),
+    keyPrefix: 'upload',
+    message: 'Too many file uploads in a short period. Please wait a moment and try again.',
+  });
+  const authRateLimiter = createRateLimiter({
+    enabled: rateLimitEnabled,
+    windowMs:
+      options.rateLimit?.windowMs ??
+      parsePositiveInt(process.env.RATE_LIMIT_AUTH_WINDOW_MS, 15 * 60_000),
+    maxRequests:
+      options.rateLimit?.authMax ?? parsePositiveInt(process.env.RATE_LIMIT_AUTH_MAX, 20),
+    keyPrefix: 'coord-auth',
+    message: 'Too many coordinator verification attempts. Please try again later.',
+  });
 
   const isCoordinatorAuthorized = (req: express.Request): boolean => {
     const provided =
@@ -159,15 +251,35 @@ export function createApp(options: {
   });
 
   app.get('/api/health', (_req, res) => {
-    res.json({
-      ok: true,
+    let dbOk = false;
+    let uploadsOk = false;
+
+    try {
+      const row = db.prepare('SELECT 1 AS ok').get() as { ok?: number } | undefined;
+      dbOk = row?.ok === 1;
+    } catch {
+      dbOk = false;
+    }
+
+    try {
+      fs.accessSync(uploadsDir, fs.constants.R_OK | fs.constants.W_OK);
+      uploadsOk = true;
+    } catch {
+      uploadsOk = false;
+    }
+
+    const ok = dbOk && uploadsOk;
+    res.status(ok ? 200 : 503).json({
+      ok,
+      database: dbOk ? 'ok' : 'unavailable',
+      uploads: uploadsOk ? 'ok' : 'unavailable',
       geminiConfigured: defaultGeminiService.isConfigured(),
       geminiCircuitState: defaultGeminiService.getCircuitState(),
       timestamp: new Date().toISOString(),
     });
   });
 
-  app.post('/api/coordinator/verify', (req, res) => {
+  app.post('/api/coordinator/verify', authRateLimiter, (req, res) => {
     const code = typeof req.body?.code === 'string' ? req.body.code.trim() : '';
     if (!code || code !== getCoordinatorAccessCode()) {
       res.status(401).json({ error: 'Invalid coordinator access code.' });
@@ -193,7 +305,7 @@ export function createApp(options: {
     res.json(saved);
   });
 
-  app.post('/api/ai/analyze', async (req, res) => {
+  app.post('/api/ai/analyze', aiRateLimiter, async (req, res) => {
     const parsed = AiAnalyzeRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -233,7 +345,7 @@ export function createApp(options: {
     }
   });
 
-  app.post('/api/ai/structure', async (req, res) => {
+  app.post('/api/ai/structure', aiRateLimiter, async (req, res) => {
     const parsed = AiStructureRequestSchema.safeParse(req.body);
     if (!parsed.success) {
       res.status(400).json({
@@ -275,7 +387,7 @@ export function createApp(options: {
     }
   });
 
-  app.post('/api/uploads', (req, res) => {
+  app.post('/api/uploads', uploadRateLimiter, (req, res) => {
     upload.single('file')(req, res, (err) => {
       if (err) {
         const message =
@@ -372,6 +484,7 @@ export function createApp(options: {
       return;
     }
 
+    res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
     res.type(att.mimeType);
     if (!att.isImage) {
       const safeDownloadName = path.basename(att.originalName).replace(/["\r\n]/g, '_');
@@ -564,6 +677,23 @@ export function createApp(options: {
       console.error('[DELETE /api/incidents/:id]', err);
       res.status(500).json({ error: 'Failed to delete report.' });
     }
+  });
+
+  app.use((err: unknown, req: express.Request, res: express.Response, next: express.NextFunction) => {
+    if (err instanceof SyntaxError && 'body' in err) {
+      res.status(400).json({ error: 'Malformed JSON request body.' });
+      return;
+    }
+    if (err instanceof Error && err.message === 'Origin not allowed by CORS policy.') {
+      res.status(403).json({ error: err.message, code: 'CORS_FORBIDDEN' });
+      return;
+    }
+    if (res.headersSent) {
+      next(err);
+      return;
+    }
+    console.error(`[${req.method} ${req.path}]`, err);
+    res.status(500).json({ error: 'Internal server error.' });
   });
 
   return app;

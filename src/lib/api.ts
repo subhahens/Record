@@ -11,6 +11,35 @@ import {
   type UrgencyLevel,
 } from '../../shared/schemas';
 
+const RAW_API_BASE = (import.meta.env.VITE_API_URL ?? '').trim().replace(/\/+$/, '');
+
+export const API_BASE_URL = RAW_API_BASE;
+
+export function apiUrl(path: string): string {
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return API_BASE_URL ? `${API_BASE_URL}${normalizedPath}` : normalizedPath;
+}
+
+export function resolveAssetUrl(url: string): string {
+  if (!url) return url;
+  if (/^https?:\/\//i.test(url)) return url;
+  return apiUrl(url);
+}
+
+function normalizeAttachment(att: UploadedAttachment): UploadedAttachment {
+  return {
+    ...att,
+    url: resolveAssetUrl(att.url),
+  };
+}
+
+function normalizeIncident(incident: IncidentRecord): IncidentRecord {
+  return {
+    ...incident,
+    attachments: (incident.attachments ?? []).map(normalizeAttachment),
+  };
+}
+
 export class ApiError extends Error {
   status: number;
   code?: string;
@@ -49,7 +78,7 @@ export async function getHealth(): Promise<{
   geminiConfigured: boolean;
   timestamp: string;
 }> {
-  const res = await fetch('/api/health');
+  const res = await fetch(apiUrl('/api/health'));
   return handleJson(res);
 }
 
@@ -59,7 +88,7 @@ export async function analyzeProblemApi(payload: {
   attachmentIds?: string[];
   categoryOverride?: string;
 }): Promise<AiAnalysisResponse> {
-  const res = await fetch('/api/ai/analyze', {
+  const res = await fetch(apiUrl('/api/ai/analyze'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -76,7 +105,7 @@ export async function structureReportApi(payload: {
   answers: Record<string, string | string[]>;
   attachmentIds?: string[];
 }): Promise<AiStructuredReport> {
-  const res = await fetch('/api/ai/structure', {
+  const res = await fetch(apiUrl('/api/ai/structure'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -88,26 +117,26 @@ export async function structureReportApi(payload: {
 export async function uploadFileApi(file: File): Promise<UploadedAttachment> {
   const form = new FormData();
   form.append('file', file);
-  const res = await fetch('/api/uploads', {
+  const res = await fetch(apiUrl('/api/uploads'), {
     method: 'POST',
     body: form,
   });
-  return handleJson<UploadedAttachment>(res);
+  return normalizeAttachment(await handleJson<UploadedAttachment>(res));
 }
 
 export async function createIncidentApi(
   payload: CreateIncidentRequest,
 ): Promise<IncidentRecord> {
-  const res = await fetch('/api/incidents', {
+  const res = await fetch(apiUrl('/api/incidents'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
-  return handleJson<IncidentRecord>(res);
+  return normalizeIncident(await handleJson<IncidentRecord>(res));
 }
 
 export async function verifyCoordinatorCodeApi(code: string): Promise<boolean> {
-  const res = await fetch('/api/coordinator/verify', {
+  const res = await fetch(apiUrl('/api/coordinator/verify'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ code }),
@@ -140,9 +169,9 @@ export async function listIncidentsApi(params?: {
   }
 
   const qs = sp.toString();
-  const res = await fetch(`/api/incidents${qs ? `?${qs}` : ''}`, { headers });
+  const res = await fetch(apiUrl(`/api/incidents${qs ? `?${qs}` : ''}`), { headers });
   const data = await handleJson<{ incidents: IncidentRecord[] }>(res);
-  return data.incidents;
+  return data.incidents.map(normalizeIncident);
 }
 
 export async function getIncidentApi(
@@ -154,8 +183,11 @@ export async function getIncidentApi(
   if (coordinatorCode) {
     headers['X-Coordinator-Code'] = coordinatorCode;
   }
-  const res = await fetch(`/api/incidents/${encodeURIComponent(idOrCode)}${qs}`, { headers });
-  return handleJson<IncidentRecord>(res);
+  const res = await fetch(
+    apiUrl(`/api/incidents/${encodeURIComponent(idOrCode)}${qs}`),
+    { headers },
+  );
+  return normalizeIncident(await handleJson<IncidentRecord>(res));
 }
 
 export async function updateIncidentStatusApi(
@@ -164,15 +196,18 @@ export async function updateIncidentStatusApi(
   coordinatorCode: string,
   publicNote?: string,
 ): Promise<IncidentRecord> {
-  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}/status`, {
-    method: 'PATCH',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Coordinator-Code': coordinatorCode,
+  const res = await fetch(
+    apiUrl(`/api/incidents/${encodeURIComponent(id)}/status`),
+    {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Coordinator-Code': coordinatorCode,
+      },
+      body: JSON.stringify({ status, publicNote }),
     },
-    body: JSON.stringify({ status, publicNote }),
-  });
-  return handleJson<IncidentRecord>(res);
+  );
+  return normalizeIncident(await handleJson<IncidentRecord>(res));
 }
 
 export async function addInternalNoteApi(
@@ -180,22 +215,25 @@ export async function addInternalNoteApi(
   note: string,
   coordinatorCode: string,
 ): Promise<IncidentRecord> {
-  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}/notes`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'X-Coordinator-Code': coordinatorCode,
+  const res = await fetch(
+    apiUrl(`/api/incidents/${encodeURIComponent(id)}/notes`),
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Coordinator-Code': coordinatorCode,
+      },
+      body: JSON.stringify({ note }),
     },
-    body: JSON.stringify({ note }),
-  });
-  return handleJson<IncidentRecord>(res);
+  );
+  return normalizeIncident(await handleJson<IncidentRecord>(res));
 }
 
 export async function deleteIncidentApi(
   id: string,
   trackingCode: string,
 ): Promise<{ ok: boolean; deletedId: string; trackingCode: string; message: string }> {
-  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+  const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}`), {
     method: 'DELETE',
     headers: {
       'X-Tracking-Code': trackingCode,
@@ -208,7 +246,7 @@ export async function deleteIncidentAsCoordinatorApi(
   id: string,
   coordinatorCode: string,
 ): Promise<{ ok: boolean; deletedId: string; trackingCode: string; message: string }> {
-  const res = await fetch(`/api/incidents/${encodeURIComponent(id)}`, {
+  const res = await fetch(apiUrl(`/api/incidents/${encodeURIComponent(id)}`), {
     method: 'DELETE',
     headers: {
       'X-Coordinator-Code': coordinatorCode,
@@ -218,7 +256,7 @@ export async function deleteIncidentAsCoordinatorApi(
 }
 
 export async function getSoundPreferencesApi(): Promise<SoundPreferences> {
-  const res = await fetch('/api/settings/sound');
+  const res = await fetch(apiUrl('/api/settings/sound'));
   return handleJson<SoundPreferences>(res);
 }
 
@@ -226,7 +264,7 @@ export async function updateSoundPreferencesApi(
   prefs: SoundPreferences,
   coordinatorCode: string,
 ): Promise<SoundPreferences> {
-  const res = await fetch('/api/settings/sound', {
+  const res = await fetch(apiUrl('/api/settings/sound'), {
     method: 'PUT',
     headers: {
       'Content-Type': 'application/json',

@@ -35,7 +35,11 @@ function startTestServer(
         close: (cleanup = true) =>
           new Promise<void>((res) => {
             server.close(() => {
-              db.close();
+              try {
+                db.close();
+              } catch {
+                // ignore if already closed by test
+              }
               if (cleanup) {
                 fs.rmSync(tmpDir, { recursive: true, force: true });
               }
@@ -373,9 +377,13 @@ test('Secure Report Deletion & Permanent Review-Lock lifecycle', async (t) => {
       }),
     ]);
 
-    assert.equal(coordRes.status, 200);
-    // Either delete ran first (200) or coordinator ran first (409); never an inconsistent state
-    assert.ok(delRes.status === 200 || delRes.status === 409);
+    // Either coordinator ran first (PATCH 200, DELETE 409) or delete ran first (DELETE 200, PATCH 404); never an inconsistent state
+    const coordFirst = coordRes.status === 200 && delRes.status === 409;
+    const deleteFirst = delRes.status === 200 && coordRes.status === 404;
+    assert.ok(
+      coordFirst || deleteFirst,
+      `Unexpected concurrent outcomes: coord=${coordRes.status}, delete=${delRes.status}`,
+    );
   });
 
   await t.test('File-cleanup failure during deletion is handled safely without DB inconsistency', async () => {
@@ -561,5 +569,129 @@ test('Secure Report Deletion & Permanent Review-Lock lifecycle', async (t) => {
     assert.equal(lookup.status, 404);
     const attRow = srv.db.prepare('SELECT 1 FROM attachments WHERE id = ?').get(att.id);
     assert.equal(attRow, undefined);
+  });
+});
+
+test('Production deployment hardening: healthcheck, CORS allowlist, rate limit, and malformed JSON', async (t) => {
+  await t.test('GET /api/health reports database and uploads readiness and 503 if DB closes', async () => {
+    const srv = await startTestServer();
+    try {
+      const okRes = await fetch(`${srv.baseUrl}/api/health`);
+      assert.equal(okRes.status, 200);
+      const okBody = (await okRes.json()) as {
+        ok: boolean;
+        database: string;
+        uploads: string;
+      };
+      assert.equal(okBody.ok, true);
+      assert.equal(okBody.database, 'ok');
+      assert.equal(okBody.uploads, 'ok');
+
+      srv.db.close();
+      const failRes = await fetch(`${srv.baseUrl}/api/health`);
+      assert.equal(failRes.status, 503);
+      const failBody = (await failRes.json()) as {
+        ok: boolean;
+        database: string;
+      };
+      assert.equal(failBody.ok, false);
+      assert.equal(failBody.database, 'unavailable');
+    } finally {
+      await srv.close();
+    }
+  });
+
+  await t.test('CORS_ORIGIN allowlist permits allowed origin and blocks disallowed origin', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'record-cors-test-'));
+    const db = createDatabase(path.join(tmpDir, 'test.db'));
+    const app = createApp({
+      db,
+      uploadsDir: path.join(tmpDir, 'uploads'),
+      corsOrigin: 'https://allowed.example.com',
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const allowedRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://allowed.example.com' },
+      });
+      assert.equal(allowedRes.status, 200);
+      assert.equal(
+        allowedRes.headers.get('access-control-allow-origin'),
+        'https://allowed.example.com',
+      );
+
+      const blockedRes = await fetch(`${baseUrl}/api/health`, {
+        headers: { Origin: 'https://evil.example.com' },
+      });
+      assert.equal(blockedRes.status, 403);
+    } finally {
+      await new Promise<void>((res) => server.close(() => res()));
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Rate limiter blocks excessive requests with 429 and Retry-After', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'record-rl-test-'));
+    const db = createDatabase(path.join(tmpDir, 'test.db'));
+    const app = createApp({
+      db,
+      uploadsDir: path.join(tmpDir, 'uploads'),
+      rateLimit: { enabled: true, windowMs: 60_000, authMax: 2, aiMax: 2, uploadMax: 2 },
+    });
+    const server = http.createServer(app);
+    await new Promise<void>((res) => server.listen(0, '127.0.0.1', res));
+    const addr = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+    try {
+      const r1 = await fetch(`${baseUrl}/api/coordinator/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'wrong' }),
+      });
+      assert.equal(r1.status, 401);
+
+      const r2 = await fetch(`${baseUrl}/api/coordinator/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'wrong' }),
+      });
+      assert.equal(r2.status, 401);
+
+      const r3 = await fetch(`${baseUrl}/api/coordinator/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: 'wrong' }),
+      });
+      assert.equal(r3.status, 429);
+      assert.ok(r3.headers.get('retry-after'));
+      const body = (await r3.json()) as { code: string };
+      assert.equal(body.code, 'RATE_LIMITED');
+    } finally {
+      await new Promise<void>((res) => server.close(() => res()));
+      db.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  await t.test('Malformed JSON body returns 400 JSON instead of HTML error page', async () => {
+    const srv = await startTestServer();
+    try {
+      const res = await fetch(`${srv.baseUrl}/api/incidents`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{invalid-json',
+      });
+      assert.equal(res.status, 400);
+      const body = (await res.json()) as { error: string };
+      assert.match(body.error, /Malformed JSON/i);
+    } finally {
+      await srv.close();
+    }
   });
 });
